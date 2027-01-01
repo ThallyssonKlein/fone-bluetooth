@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Alterna o fone Bluetooth entre o computador e o celular.
+#   fone-bluetooth            alterna
+#   fone-bluetooth pc         passa o fone pro computador
+#   fone-bluetooth celular    solta o fone, que fica com o celular
+#
+# Adaptado para Ubuntu 26.04 + KDE Plasma 6 (Wayland) + PipeWire (pipewire-pulse).
+# Atalho: Meta+F, registrado em ~/.local/share/kglobalaccel/fone-bluetooth.desktop
+set -u
+
+MAC="@MAC@"
+NOME="@NOME@"
+ID="${MAC//:/_}"
+CARD="bluez_card.$ID"              # nome da placa no PipeWire
+SINK_PREFIXO="bluez_output.$MAC"   # saída: bluez_output.<MAC> (às vezes com sufixo, ex. .1)
+PERFIL="a2dp-sink"
+NOTIF_ID_FILE="${XDG_RUNTIME_DIR:-/tmp}/fone-bluetooth.notif"
+
+aviso() {
+    # Substitui a notificação anterior do script (no KDE o -r funciona; a dica
+    # x-canonical-private-synchronous é só do GNOME/Ubuntu).
+    local antigo novo
+    antigo=$(cat "$NOTIF_ID_FILE" 2>/dev/null)
+    novo=$(notify-send -a "Fone Bluetooth" -i audio-headphones -p \
+        ${antigo:+-r "$antigo"} "$NOME" "$1" 2>/dev/null) && echo "$novo" >"$NOTIF_ID_FILE"
+    echo "$1"
+}
+
+conectado() {
+    bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"
+}
+
+# Imprime o nome da saída do fone, se existir.
+saida() {
+    pactl list short sinks | cut -f2 | grep -m1 -F "$SINK_PREFIXO"
+}
+
+bluetooth_ligado() {
+    bluetoothctl show 2>/dev/null | grep -q "Powered: yes"
+}
+
+ligar_bluetooth() {
+    bluetooth_ligado && return 0
+    rfkill unblock bluetooth 2>/dev/null
+    local i
+    for i in $(seq 1 10); do
+        bluetoothctl power on >/dev/null 2>&1
+        bluetooth_ligado && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+conectar() {
+    local tentativa
+    for tentativa in 1 2 3; do
+        timeout 15 bluetoothctl connect "$MAC" >/dev/null 2>&1
+        conectado && return 0
+        sleep 2
+    done
+    return 1
+}
+
+para_pc() {
+    aviso "Conectando no computador..."
+    if ! ligar_bluetooth; then
+        aviso "Não consegui ligar o Bluetooth do computador."
+        return 1
+    fi
+    if ! conectado && ! conectar; then
+        aviso "Não conectou. O fone está ligado e com conexão livre?"
+        return 1
+    fi
+
+    # A saída de áudio aparece no PipeWire um pouco depois da conexão.
+    local i sink=""
+    for i in $(seq 1 20); do
+        pactl set-card-profile "$CARD" "$PERFIL" 2>/dev/null
+        sink=$(saida) && break
+        sleep 0.5
+    done
+    if [ -z "$sink" ]; then
+        aviso "Conectou, mas a saída de áudio não apareceu."
+        return 1
+    fi
+
+    pactl set-default-sink "$sink"
+    local stream
+    for stream in $(pactl list short sink-inputs | cut -f1); do
+        pactl move-sink-input "$stream" "$sink" 2>/dev/null
+    done
+    destravar_volumes
+    # O Spotify às vezes zera o volume um pouco depois; confere de novo.
+    ( sleep 3; destravar_volumes ) &
+    aviso "🎧 Com o computador"
+}
+
+# O Spotify às vezes deixa o volume mestre interno do stream (Props "volume",
+# que o pactl/KDE não mostram) em 0 quando a saída Bluetooth some e volta.
+# Fica "tocando" mas manda silêncio. Volta pra 1.0 qualquer stream de saída
+# nesse estado; o volume normal (channelVolumes) não é mexido.
+destravar_volumes() {
+    local id
+    for id in $(pw-dump 2>/dev/null | python3 -I -c '
+import json, sys
+for o in json.load(sys.stdin):
+    i = o.get("info") or {}
+    if i.get("props", {}).get("media.class") != "Stream/Output/Audio":
+        continue
+    for p in (i.get("params") or {}).get("Props", []):
+        if p.get("volume") == 0.0 and not p.get("mute"):
+            print(o["id"]); break
+'); do
+        pw-cli set-param "$id" Props '{ volume: 1.0 }' >/dev/null 2>&1
+    done
+}
+
+para_celular() {
+    if conectado; then
+        timeout 10 bluetoothctl disconnect "$MAC" >/dev/null 2>&1
+        sleep 1
+    fi
+    if conectado; then
+        aviso "Não consegui desconectar do computador."
+        return 1
+    fi
+    aviso "📱 Liberado pro celular"
+}
+
+# Evita duas trocas ao mesmo tempo se o atalho for apertado de novo.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/fone-bluetooth.lock"
+flock -n 9 || exit 0
+
+case "${1:-alternar}" in
+    pc)       para_pc ;;
+    celular)  para_celular ;;
+    alternar) if conectado; then para_celular; else para_pc; fi ;;
+    *)        echo "uso: fone-bluetooth [pc|celular]" >&2; exit 2 ;;
+esac

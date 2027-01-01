@@ -1,0 +1,8 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Exec=@BIN@/fone-bluetooth
+Name=Alternar fone Bluetooth (PC/celular)
+Icon=audio-headphones
+StartupNotify=false
+Type=Application
+X-KDE-GlobalAccel-CommandShortcut=true
